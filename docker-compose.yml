@@ -3,25 +3,49 @@ version: '3'
 volumes:
   pg_data:
   static:
+  media:
 
 services:
-  db:
+  postgres:
     image: postgres:13
+    env_file: .env
     volumes:
       - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
   backend:
     build: ./backend/
     env_file: .env
+    environment:
+      STATIC_ROOT: /static/static
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - static:/static
+      - media:/app/media
+    restart: unless-stopped
+
   frontend:
-    env_file: .env
     build: ./frontend/
     command: cp -r /app/build/. /static/
     volumes:
       - static:/static
+    restart: "no"
+
   gateway:
     build: ./nginx/
-    env_file: .env
     ports:
-      - 9000:80
+      - "9000:80"
+    depends_on:
+      - backend
+      - frontend
     volumes:
-      - static:/static
+      - static:/static:ro
+      - media:/media:ro
+    restart: unless-stopped

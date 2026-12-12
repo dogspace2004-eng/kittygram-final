@@ -1,0 +1,53 @@
+version: '3'
+
+volumes:
+  pg_data:
+  static:
+  media:
+
+services:
+  postgres:
+    image: postgres:13
+    env_file: .env
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  backend:
+    image: ${DOCKERHUB_USERNAME}/kittygram_backend:latest
+    env_file: .env
+    environment:
+      STATIC_ROOT: /static/static
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - static:/static
+      - media:/app/media
+    restart: unless-stopped
+
+  frontend:
+    image: ${DOCKERHUB_USERNAME}/kittygram_frontend:latest
+    command: cp -r /app/build/. /static/
+    volumes:
+      - static:/static
+    restart: "no"
+
+  gateway:
+    image: ${DOCKERHUB_USERNAME}/kittygram_gateway:latest
+    ports:
+      - "9000:80"
+    depends_on:
+      backend:
+        condition: service_started
+      frontend:
+        condition: service_completed_successfully
+    volumes:
+      - static:/static:ro
+      - media:/media:ro
+    restart: unless-stopped
