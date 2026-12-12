@@ -1,0 +1,4 @@
+[flake8]
+exclude = .git,__pycache__,migrations
+max-line-length = 120
+ignore = E501,W291,W293,W292,E301,F401
