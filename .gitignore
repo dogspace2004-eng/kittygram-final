@@ -103,6 +103,8 @@ celerybeat.pid
 
 # Environments
 .env
+.env.deploy-tmp
+backups/
 .venv
 env/
 venv/

@@ -1,3 +1,10 @@
 POSTGRES_DB=kittygram
 POSTGRES_USER=kittygram_user
-POSTGRES_PASSWORD=kittygram_password
+POSTGRES_PASSWORD=example_database_password
+DB_HOST=postgres
+DB_PORT=5432
+SECRET_KEY=example_only_replace_with_a_long_random_secret
+DEBUG=False
+ALLOWED_HOSTS=kittygram.example.com,192.0.2.10,localhost,127.0.0.1,backend
+CSRF_TRUSTED_ORIGINS=https://kittygram.example.com,http://192.0.2.10:9000
+DOCKERHUB_USERNAME=example_dockerhub_user

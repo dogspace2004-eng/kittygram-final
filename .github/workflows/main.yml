@@ -2,74 +2,101 @@ name: Kittygram CI/CD
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kittygram-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  tests:
+  backend_tests:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ['3.10', '3.11', '3.12']
+    services:
+      postgres:
+        image: postgres:13
+        env:
+          POSTGRES_DB: kittygram
+          POSTGRES_USER: kittygram_user
+          POSTGRES_PASSWORD: ci_password
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd="pg_isready -U kittygram_user -d kittygram"
+          --health-interval=5s --health-timeout=3s --health-retries=20
+    env:
+      SECRET_KEY: ci-only-non-production-key
+      DEBUG: 'False'
+      ALLOWED_HOSTS: localhost,127.0.0.1,testserver,backend
+      POSTGRES_DB: kittygram
+      POSTGRES_USER: kittygram_user
+      POSTGRES_PASSWORD: ci_password
+      DB_HOST: 127.0.0.1
+      DB_PORT: '5432'
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
-          python-version: 3.12
-
+          python-version: ${{ matrix.python-version }}
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install flake8==6.0.0
-          pip install -r backend/requirements.txt
-
+          pip install flake8==6.0.0 -r backend/requirements.txt
       - name: PEP8 check
         run: flake8 backend/
-
-      - name: Backend tests
+      - name: Django checks and API tests against PostgreSQL
+        working-directory: backend
         run: |
-          cd backend
+          python manage.py check
           python manage.py test
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+  frontend_tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: 18
-
+          node-version: '18'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
       - name: Frontend tests
+        working-directory: frontend
+        env:
+          CI: 'true'
         run: |
-          cd frontend
           npm ci
           npm test -- --watchAll=false
 
   build_and_push:
-    needs: tests
+    needs: [backend_tests, frontend_tests]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Login to Docker Hub
-        uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-
       - name: Build and push backend
         uses: docker/build-push-action@v5
         with:
           context: ./backend
           push: true
           tags: ${{ secrets.DOCKERHUB_USERNAME }}/kittygram_backend:latest
-
       - name: Build and push frontend
         uses: docker/build-push-action@v5
         with:
           context: ./frontend
           push: true
           tags: ${{ secrets.DOCKERHUB_USERNAME }}/kittygram_frontend:latest
-
       - name: Build and push gateway
         uses: docker/build-push-action@v5
         with:
@@ -82,57 +109,86 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Copy docker-compose.production.yml to server
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install acceptance test dependencies
+        run: pip install -r backend/requirements.txt
+      - name: Read public deployment URL
+        run: |
+          python - <<'PYTHON'
+          import os
+          from urllib.parse import urlsplit
+          import yaml
+          with open('tests.yml') as stream:
+              url = yaml.safe_load(stream)['kittygram_domain'].rstrip('/')
+          if urlsplit(url).scheme not in ('http', 'https') or not urlsplit(url).hostname:
+              raise SystemExit('Invalid kittygram_domain in tests.yml')
+          with open(os.environ['GITHUB_ENV'], 'a') as stream:
+              stream.write(f'PUBLIC_URL={url}\n')
+          PYTHON
+      - name: Copy deployment configuration
         uses: appleboy/scp-action@v0.1.7
         with:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USER }}
           key: ${{ secrets.SSH_KEY }}
-          source: "docker-compose.production.yml"
-          target: "~/kittygram-final/"
-
-      - name: Create .env on server
+          source: docker-compose.production.yml,scripts/prepare_env.py
+          target: '~/kittygram-final/'
+      - name: Deploy and migrate
         uses: appleboy/ssh-action@v1.0.3
+        env:
+          APP_ENV: ${{ secrets.ENV_FILE }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
         with:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USER }}
           key: ${{ secrets.SSH_KEY }}
+          envs: APP_ENV,DOCKERHUB_USERNAME,PUBLIC_URL
+          command_timeout: 15m
           script: |
-            echo "${{ secrets.ENV_FILE }}" > ~/kittygram-final/.env
-
-      - name: Deploy on server
-        uses: appleboy/ssh-action@v1.0.3
-        with:
-          host: ${{ secrets.SSH_HOST }}
-          username: ${{ secrets.SSH_USER }}
-          key: ${{ secrets.SSH_KEY }}
-          script: |
+            set -eu
             cd ~/kittygram-final
-            export DOCKERHUB_USERNAME=${{ secrets.DOCKERHUB_USERNAME }}
+            umask 077
+            python3 scripts/prepare_env.py
+            docker compose -f docker-compose.production.yml config --quiet
+            backup=''
+            if docker compose -f docker-compose.production.yml ps --status running --services | grep -qx backend; then
+              engine=$(docker compose -f docker-compose.production.yml exec -T backend python -c "import os; os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'kittygram_backend.settings'); from django.conf import settings; print(settings.DATABASES['default']['ENGINE'])")
+              if [ "$engine" = 'django.db.backends.sqlite3' ]; then
+                mkdir -p backups
+                backup="backups/sqlite-before-postgresql-$(date -u +%Y%m%dT%H%M%SZ).json"
+                docker compose -f docker-compose.production.yml exec -T backend python manage.py dumpdata --natural-foreign --natural-primary --exclude contenttypes --exclude auth.permission --exclude admin.logentry > "$backup"
+                echo "SQLite data backed up on the server before switching to PostgreSQL."
+              fi
+            fi
             docker compose -f docker-compose.production.yml pull
-            docker compose -f docker-compose.production.yml down
+            docker compose -f docker-compose.production.yml up -d --force-recreate frontend
             docker compose -f docker-compose.production.yml up -d
-            docker compose -f docker-compose.production.yml exec -T backend python manage.py migrate
+            docker compose -f docker-compose.production.yml exec -T backend python manage.py migrate --noinput
+            if [ -n "$backup" ]; then
+              existing=$(docker compose -f docker-compose.production.yml exec -T backend python manage.py shell -c "from django.contrib.auth import get_user_model; from cats.models import Cat; print('yes' if get_user_model().objects.exists() or Cat.objects.exists() else 'no')")
+              if [ "$existing" != 'no' ]; then
+                echo 'PostgreSQL already contains users or cats; SQLite backup preserved for manual merge.'
+                exit 1
+              fi
+              docker compose -f docker-compose.production.yml exec -T backend python manage.py loaddata --format=json - < "$backup"
+            fi
             docker compose -f docker-compose.production.yml exec -T backend python manage.py collectstatic --noinput
-
-      - name: Run tests on server
-        uses: appleboy/ssh-action@v1.0.3
-        with:
-          host: ${{ secrets.SSH_HOST }}
-          username: ${{ secrets.SSH_USER }}
-          key: ${{ secrets.SSH_KEY }}
-          script: |
-            cd ~/kittygram-final
-            docker compose -f docker-compose.production.yml exec -T backend python manage.py test
-
-      - name: Telegram notification
-        if: always()
+            docker compose -f docker-compose.production.yml exec -T gateway nginx -t
+            docker compose -f docker-compose.production.yml exec -T gateway nginx -s reload
+            docker compose -f docker-compose.production.yml ps
+      - name: Test deployed registration, cats, photos and admin static files
+        run: |
+          python scripts/check_deployment.py "$PUBLIC_URL" --functional
+          pytest
+      - name: Telegram success notification
+        if: success()
         uses: appleboy/telegram-action@master
         with:
           to: ${{ secrets.TELEGRAM_CHAT_ID }}
           token: ${{ secrets.TELEGRAM_TOKEN }}
           message: |
-            Kittygram deploy ${{ job.status }}
-            Commit: ${{ github.event.head_commit.message }}
+            Kittygram deployed and acceptance tests passed.
+            Commit: ${{ github.sha }}
             Author: ${{ github.actor }}
